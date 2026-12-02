@@ -17,7 +17,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
-	"github.com/amnezia-vpn/amneziawg-go/v3/conn/winrio"
+	"github.com/supergreenmaster/amneziawg-go/v3/conn/winrio"
 )
 
 const (

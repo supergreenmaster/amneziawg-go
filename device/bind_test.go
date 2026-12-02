@@ -8,7 +8,7 @@ package device
 import (
 	"errors"
 
-	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
+	"github.com/supergreenmaster/amneziawg-go/v3/conn"
 )
 
 type DummyDatagram struct {

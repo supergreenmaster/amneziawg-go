@@ -11,10 +11,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
-	"github.com/amnezia-vpn/amneziawg-go/v3/ratelimiter"
-	"github.com/amnezia-vpn/amneziawg-go/v3/rwcancel"
-	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
+	"github.com/supergreenmaster/amneziawg-go/v3/conn"
+	"github.com/supergreenmaster/amneziawg-go/v3/ratelimiter"
+	"github.com/supergreenmaster/amneziawg-go/v3/rwcancel"
+	"github.com/supergreenmaster/amneziawg-go/v3/tun"
 )
 
 type Device struct {

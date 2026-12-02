@@ -14,9 +14,9 @@ import (
 	"net/http"
 	"net/netip"
 
-	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
-	"github.com/amnezia-vpn/amneziawg-go/v3/device"
-	"github.com/amnezia-vpn/amneziawg-go/v3/tun/netstack"
+	"github.com/supergreenmaster/amneziawg-go/v3/conn"
+	"github.com/supergreenmaster/amneziawg-go/v3/device"
+	"github.com/supergreenmaster/amneziawg-go/v3/tun/netstack"
 )
 
 func main() {

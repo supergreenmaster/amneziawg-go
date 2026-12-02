@@ -18,7 +18,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/amnezia-vpn/amneziawg-go/v3/ipc"
+	"github.com/supergreenmaster/amneziawg-go/v3/ipc"
 )
 
 type IPCError struct {

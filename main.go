@@ -14,10 +14,10 @@ import (
 	"runtime"
 	"strconv"
 
-	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
-	"github.com/amnezia-vpn/amneziawg-go/v3/device"
-	"github.com/amnezia-vpn/amneziawg-go/v3/ipc"
-	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
+	"github.com/supergreenmaster/amneziawg-go/v3/conn"
+	"github.com/supergreenmaster/amneziawg-go/v3/device"
+	"github.com/supergreenmaster/amneziawg-go/v3/ipc"
+	"github.com/supergreenmaster/amneziawg-go/v3/tun"
 	"golang.org/x/sys/unix"
 )
 
