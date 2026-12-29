@@ -8,6 +8,7 @@ package device
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -156,8 +157,8 @@ func (device *Device) IpcGetOperation(w io.Writer) error {
 			sendf("h4=%s", header.ToString())
 		}
 
-		for i, ipacket := range device.ipackets {
-			if ipacket != nil {
+		for i := range device.ipackets {
+			if ipacket := device.ipackets[i].Load(); ipacket != nil {
 				sendf("i%d=%s", i+1, ipacket.Spec)
 			}
 		}
@@ -212,6 +213,15 @@ func (device *Device) IpcGetOperation(w io.Writer) error {
 
 			if keepalive := peer.persistentKeepaliveInterval.Load(); !keepalive.IsZero() {
 				sendf("persistent_keepalive_interval=%s", keepalive.ToString())
+			}
+
+			if relay := peer.relay.Load(); relay != nil {
+				if !relay.Key.IsZero() {
+					keyf("relay_key", (*[32]byte)(&relay.Key))
+				}
+				if relay.pathLen > 0 {
+					sendf("relay_path=%x", relay.Path())
+				}
 			}
 
 			device.allowedips.EntriesForPeer(peer, func(prefix netip.Prefix) bool {
@@ -358,8 +368,7 @@ func (device *Device) handleDeviceLine(ipcDev *ipcSetDevice, key, value string) 
 			return ipcErrorf(ipc.IpcErrorInvalid, "failed to parse jc: %w", err)
 		}
 
-		device.log.Verbosef("UAPI: Updating junk count")
-		device.junk.count.Store(uint32(jc))
+		ipcDev.junk.count = uint32(jc)
 
 	case "jmin":
 		jmin, err := strconv.ParseUint(value, 10, 32)
@@ -367,8 +376,7 @@ func (device *Device) handleDeviceLine(ipcDev *ipcSetDevice, key, value string) 
 			return ipcErrorf(ipc.IpcErrorInvalid, "failed to parse jmin: %w", err)
 		}
 
-		device.log.Verbosef("UAPI: Updating junk min")
-		device.junk.min.Store(uint32(jmin))
+		ipcDev.junk.min = uint32(jmin)
 
 	case "jmax":
 		jmax, err := strconv.ParseUint(value, 10, 32)
@@ -376,8 +384,7 @@ func (device *Device) handleDeviceLine(ipcDev *ipcSetDevice, key, value string) 
 			return ipcErrorf(ipc.IpcErrorInvalid, "failed to parse jmax: %w", err)
 		}
 
-		device.log.Verbosef("UAPI: Updating junk max")
-		device.junk.max.Store(uint32(jmax))
+		ipcDev.junk.max = uint32(jmax)
 
 	case "s1":
 		padding, err := strconv.ParseUint(value, 10, 16)
@@ -440,35 +447,35 @@ func (device *Device) handleDeviceLine(ipcDev *ipcSetDevice, key, value string) 
 		if err != nil {
 			return ipcErrorf(ipc.IpcErrorInvalid, "failed to parse I1: %w", err)
 		}
-		device.ipackets[0] = chain
+		device.ipackets[0].Store(chain)
 
 	case "i2":
 		chain, err := newObfChain(value)
 		if err != nil {
 			return ipcErrorf(ipc.IpcErrorInvalid, "failed to parse I2: %w", err)
 		}
-		device.ipackets[1] = chain
+		device.ipackets[1].Store(chain)
 
 	case "i3":
 		chain, err := newObfChain(value)
 		if err != nil {
 			return ipcErrorf(ipc.IpcErrorInvalid, "failed to parse I3: %w", err)
 		}
-		device.ipackets[2] = chain
+		device.ipackets[2].Store(chain)
 
 	case "i4":
 		chain, err := newObfChain(value)
 		if err != nil {
 			return ipcErrorf(ipc.IpcErrorInvalid, "failed to parse I4: %w", err)
 		}
-		device.ipackets[3] = chain
+		device.ipackets[3].Store(chain)
 
 	case "i5":
 		chain, err := newObfChain(value)
 		if err != nil {
 			return ipcErrorf(ipc.IpcErrorInvalid, "failed to parse I5: %w", err)
 		}
-		device.ipackets[4] = chain
+		device.ipackets[4].Store(chain)
 
 	case "header_protection_key":
 		var key HeaderCipherKey
@@ -556,11 +563,18 @@ type ipcSetPeer struct {
 	dummy   bool // dummy reports whether this peer is a temporary, placeholder peer
 	created bool // new reports whether this is a newly created peer
 	pkaOn   bool // pkaOn reports whether the peer had the persistent keepalive turn on
+
+	newRelay *Relay // newRelay is the staged relay config, stored in handlePostConfig
 }
 
 func (peer *ipcSetPeer) handlePostConfig() {
+	newRelay := peer.newRelay
+	peer.newRelay = nil
 	if peer.Peer == nil || peer.dummy {
 		return
+	}
+	if newRelay != nil {
+		peer.relay.Store(newRelay)
 	}
 	if peer.created {
 		peer.endpoint.disableRoaming = peer.device.net.brokenRoaming && peer.endpoint.val != nil
@@ -709,6 +723,16 @@ func (device *Device) handlePeerLine(
 			device.allowedips.Remove(prefix, peer.Peer)
 		}
 
+	case "relay_key", "relay_path":
+		device.log.Verbosef("%v - UAPI: Updating %s", peer.Peer, key)
+		if peer.newRelay == nil {
+			relay := *cmp.Or(peer.relay.Load(), &Relay{})
+			peer.newRelay = &relay
+		}
+		if err := peer.newRelay.set(key, value); err != nil {
+			return ipcErrorf(ipc.IpcErrorInvalid, "failed to set %s: %w", key, err)
+		}
+
 	case "protocol_version":
 		if value != "1" {
 			return ipcErrorf(ipc.IpcErrorInvalid, "invalid protocol version: %v", value)
@@ -801,6 +825,11 @@ type ipcSetDevice struct {
 		cookie    uint32
 		transport uint32
 	}
+	junk struct {
+		min   uint32
+		max   uint32
+		count uint32
+	}
 	headerProtectionKey HeaderCipherKey
 }
 
@@ -817,6 +846,10 @@ func (d *ipcSetDevice) fromDevice(device *Device) {
 	d.paddings.response = device.paddings.response.Load()
 	d.paddings.cookie = device.paddings.cookie.Load()
 	d.paddings.transport = device.paddings.transport.Load()
+
+	d.junk.min = device.junk.min.Load()
+	d.junk.max = device.junk.max.Load()
+	d.junk.count = device.junk.count.Load()
 
 	d.headerProtectionKey = device.headerProtection.key
 }
@@ -853,7 +886,7 @@ func (d *ipcSetDevice) mergeWithDevice(device *Device) error {
 		paddings := []uint32{d.paddings.init, d.paddings.response, d.paddings.cookie, d.paddings.transport}
 		for i, padding := range paddings {
 			if padding < HeaderCipherNonceSize {
-				return fmt.Errorf("S%d must be more then %d to use headerProtection", i, HeaderCipherNonceSize)
+				return fmt.Errorf("S%d must be at least %d to use header protection, got %d", i+1, HeaderCipherNonceSize, padding)
 			}
 		}
 	}
@@ -869,6 +902,19 @@ func (d *ipcSetDevice) mergeWithDevice(device *Device) error {
 
 	device.log.Verbosef("UAPI: Updating s4 padding")
 	device.paddings.transport.Store(d.paddings.transport)
+
+	if d.junk.min > d.junk.max {
+		return fmt.Errorf("jmin (%d) must not be greater than jmax (%d)", d.junk.min, d.junk.max)
+	}
+
+	device.log.Verbosef("UAPI: Updating junk min")
+	device.junk.min.Store(d.junk.min)
+
+	device.log.Verbosef("UAPI: Updating junk max")
+	device.junk.max.Store(d.junk.max)
+
+	device.log.Verbosef("UAPI: Updating junk count")
+	device.junk.count.Store(d.junk.count)
 
 	device.log.Verbosef("UAPI: Updating header protection key")
 	device.headerProtection.key = d.headerProtectionKey
