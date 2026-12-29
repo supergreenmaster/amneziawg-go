@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"golang.org/x/net/ipv4"
@@ -43,6 +44,12 @@ type StdNetBind struct {
 	// these two fields are not guarded by mu
 	udpAddrPool sync.Pool
 	msgsPool    sync.Pool
+
+	// socketControl is called for each UDP socket created by Open, before
+	// bind(). It is stored atomically so SetSocketControl can be called
+	// concurrently with Open (e.g. when the platform network path changes
+	// while the tunnel is running); the next Open uses the latest value.
+	socketControl atomic.Pointer[controlFn]
 
 	blackhole4 bool
 	blackhole6 bool
@@ -119,8 +126,20 @@ func (e *StdNetEndpoint) DstToString() string {
 	return e.AddrPort.String()
 }
 
-func listenNet(network string, port int) (*net.UDPConn, int, error) {
-	conn, err := listenConfig().ListenPacket(context.Background(), network, ":"+strconv.Itoa(port))
+func listenNet(network string, port int, socketControl controlFn) (*net.UDPConn, int, error) {
+	lc := listenConfig()
+	if socketControl != nil {
+		baseControl := lc.Control
+		lc.Control = func(network, address string, c syscall.RawConn) error {
+			if baseControl != nil {
+				if err := baseControl(network, address, c); err != nil {
+					return err
+				}
+			}
+			return socketControl(network, address, c)
+		}
+	}
+	conn, err := lc.ListenPacket(context.Background(), network, ":"+strconv.Itoa(port))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -148,6 +167,10 @@ func (s *StdNetBind) Open(uport uint16) ([]ReceiveFunc, uint16, error) {
 		return nil, 0, ErrBindAlreadyOpen
 	}
 
+	// Snapshot once so the v4 and v6 sockets of one Open use the same
+	// control function even if SetSocketControl races with Open.
+	socketControl := s.socketControlFn()
+
 	// Attempt to open ipv4 and ipv6 listeners on the same port.
 	// If uport is 0, we can retry on failure.
 again:
@@ -156,13 +179,13 @@ again:
 	var v4pc *ipv4.PacketConn
 	var v6pc *ipv6.PacketConn
 
-	v4conn, port, err = listenNet("udp4", port)
+	v4conn, port, err = listenNet("udp4", port, socketControl)
 	if err != nil && !errors.Is(err, syscall.EAFNOSUPPORT) {
 		return nil, 0, err
 	}
 
 	// Listen on the same port as we're using for ipv4.
-	v6conn, port, err = listenNet("udp6", port)
+	v6conn, port, err = listenNet("udp6", port, socketControl)
 	if uport == 0 && errors.Is(err, syscall.EADDRINUSE) && tries < 100 {
 		v4conn.Close()
 		tries++
@@ -196,6 +219,31 @@ again:
 	}
 
 	return fns, uint16(port), nil
+}
+
+// SetSocketControl installs a callback invoked for each UDP socket created by
+// Open, after the socket is created and before it is bound. The callback has
+// the same semantics as net.ListenConfig.Control / net.Dialer.Control; a
+// non-nil error aborts Open.
+//
+// Passing nil clears the callback. It is safe to call SetSocketControl at any
+// time, including while the bind is open: the next Open (initial start or
+// rebind) picks up the latest value, and the v4/v6 sockets of a single Open
+// share one snapshot.
+func (s *StdNetBind) SetSocketControl(fn func(network, address string, c syscall.RawConn) error) {
+	if fn == nil {
+		s.socketControl.Store(nil)
+		return
+	}
+	control := controlFn(fn)
+	s.socketControl.Store(&control)
+}
+
+func (s *StdNetBind) socketControlFn() controlFn {
+	if p := s.socketControl.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 func (s *StdNetBind) putMessages(msgs *[]ipv6.Message) {
