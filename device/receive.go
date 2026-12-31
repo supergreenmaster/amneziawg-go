@@ -568,6 +568,12 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 				continue
 			}
 
+			if box := device.innerHook.Load(); box != nil {
+				if callInnerHook(box, elem.packet) {
+					continue
+				}
+			}
+
 			bufs = append(bufs, elem.buffer[int(elem.padding):int(elem.padding)+MessageTransportHeaderSize+len(elem.packet)])
 		}
 

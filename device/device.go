@@ -129,6 +129,16 @@ type Device struct {
 
 	randomTrailers atomic.Bool
 	disableCookies atomic.Bool
+
+	innerHook atomic.Pointer[innerPacketHookBox]
+
+	probeSend struct {
+		mu     sync.Mutex
+		closed bool
+		wg     sync.WaitGroup
+		active atomic.Int32
+		peers  map[*Peer]*probePeerSend
+	}
 }
 
 // deviceState represents the state of a Device.
@@ -432,6 +442,7 @@ func (device *Device) Close() {
 
 	device.tun.device.Close()
 	device.downLocked()
+	device.closeProbeSend()
 
 	// Remove peers before closing queues,
 	// because peers assume that queues are active.
