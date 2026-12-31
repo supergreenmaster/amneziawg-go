@@ -679,6 +679,63 @@ func TestHookConcurrentSetAndCall(t *testing.T) {
 	wg.Wait()
 }
 
+func TestHookAfterSourceValidation(t *testing.T) {
+	goroutineLeakCheck(t)
+	pair := newProbePair(t)
+	dev0, dev1 := pair[0].dev, pair[1].dev
+
+	var called atomic.Int32
+	dev1.SetInnerPacketHook(func(pkt []byte) bool {
+		called.Add(1)
+		return true
+	})
+
+	// 源地址不在 dev1 allowedips（1.0.0.1/32）内 → 源校验失败，hook 不应调用。
+	bad := probePacketV4(net.IPv4(1, 0, 0, 99), net.IPv4(1, 0, 0, 2), []byte("bad-src"))
+	if err := dev0.SendInnerPacket(bad); err != nil {
+		t.Fatal(err)
+	}
+	// 再发一个合法包确认链路工作（hook 被调用）。
+	good := probePacketV4(net.IPv4(1, 0, 0, 1), net.IPv4(1, 0, 0, 2), []byte("good-src"))
+	if err := dev0.SendInnerPacket(good); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, func() bool { return called.Load() == 1 }, "hook called once for valid source")
+	time.Sleep(100 * time.Millisecond)
+	if got := called.Load(); got != 1 {
+		t.Fatalf("hook called %d times, want 1 (bad source should be filtered before hook)", got)
+	}
+}
+
+func TestHookCloseDuringAndAfter(t *testing.T) {
+	goroutineLeakCheck(t)
+	pair := newProbePair(t)
+	dev0, dev1 := pair[0].dev, pair[1].dev
+
+	var called atomic.Int32
+	dev1.SetInnerPacketHook(func(pkt []byte) bool {
+		called.Add(1)
+		return false
+	})
+	pkt := probePacketV4(net.IPv4(1, 0, 0, 1), net.IPv4(1, 0, 0, 2), []byte("close-hook"))
+	if err := dev0.SendInnerPacket(pkt); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, func() bool { return called.Load() == 1 }, "hook called before Close")
+
+	dev1.Close()
+	// Close 后发包：dev1 接收 routine 已退出，hook 不再调用。
+	for i := 0; i < 5; i++ {
+		_ = dev0.SendInnerPacket(pkt)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := called.Load(); got != 1 {
+		t.Fatalf("hook called %d times after Close, want 1", got)
+	}
+	// Close 后 SetInnerPacketHook 安全。
+	dev1.SetInnerPacketHook(nil)
+}
+
 // ── probeSend 生命周期 / 多 peer 去重 ───────────────────────────────────────
 
 func TestSendInnerPacketFullQueuesClose(t *testing.T) {
@@ -877,6 +934,90 @@ func TestSendInnerPacketTriggerDedup(t *testing.T) {
 		close(bind.release)
 		dev.Close()
 	})
+}
+
+func TestSendInnerPacketTriggerPanicRecovery(t *testing.T) {
+	goroutineLeakCheck(t)
+	// 最小 device/peer（无 sender/其他 goroutine，避免测试自身造成竞态）：
+	// 首次 trigger 因 outbound 为 nil 在 SendStagedPackets 内 panic，recover 应复位
+	// running/again 并删除 map 条目；修复后再次 trigger 可正常消费 staged。
+	dev := &Device{}
+	dev.log = NewLogger(LogLevelError, "")
+	dev.state.state.Store(uint32(deviceStateUp))
+	dev.queue.encryption = &outboundQueue{c: make(chan *QueueOutboundElementsContainer, 1)}
+
+	peer := &Peer{device: dev}
+	peer.isRunning.Store(true)
+	peer.queue.staged = make(chan *QueueOutboundElementsContainer, 2)
+	setManualKeypair(t, peer, time.Now())
+
+	newContainer := func() *QueueOutboundElementsContainer {
+		cont := &QueueOutboundElementsContainer{}
+		cont.elems = append(cont.elems, &QueueOutboundElement{})
+		return cont
+	}
+	peer.queue.staged <- newContainer()
+
+	dev.triggerProbeSend(peer)
+	waitFor(t, 5*time.Second, func() bool {
+		dev.probeSend.mu.Lock()
+		defer dev.probeSend.mu.Unlock()
+		return dev.probeSend.peers[peer] == nil && dev.probeSend.active.Load() == 0
+	}, "panic recovery cleanup")
+
+	peer.queue.outbound = &autodrainingOutboundQueue{
+		c: make(chan *QueueOutboundElementsContainer, 1),
+	}
+	peer.queue.staged <- newContainer()
+	dev.triggerProbeSend(peer)
+	waitFor(t, 5*time.Second, func() bool {
+		return len(peer.queue.staged) == 0
+	}, "staged consumed after recovery")
+	waitFor(t, 5*time.Second, func() bool {
+		return dev.probeSend.active.Load() == 0
+	}, "trigger goroutine exit after recovery")
+}
+
+func TestSendInnerPacketStopPeerRace(t *testing.T) {
+	goroutineLeakCheck(t)
+	pair := newProbePair(t)
+	dev := pair[0].dev
+	pkt := probePacketV4(net.IPv4(1, 0, 0, 1), net.IPv4(1, 0, 0, 2), []byte("stop-race"))
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				err := dev.SendInnerPacket(pkt)
+				switch {
+				case err == nil:
+				case errors.Is(err, ErrInnerPacketClosed),
+					errors.Is(err, ErrInnerPacketDown),
+					errors.Is(err, ErrInnerPacketNoPeer),
+					errors.Is(err, ErrInnerPacketNoSession),
+					errors.Is(err, ErrInnerPacketBusy):
+				default:
+					t.Errorf("unexpected error: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	peer := probePeerOf(t, dev)
+	peer.Stop()
+	if err := dev.Up(); err != nil {
+		t.Errorf("Up: %v", err)
+	}
+	close(stop)
+	wg.Wait()
 }
 
 func TestSendInnerPacketCloseRace(t *testing.T) {
