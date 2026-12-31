@@ -264,14 +264,20 @@ func (device *Device) closeProbeSend() {
 	// 若某个 goroutine 阻塞在已停止 peer 的满 outbound 队列上（sender 已退出），
 	// 反复 flush outbound 队列腾出空间让其继续并退出；同时等待全部退出。
 	for ps.active.Load() > 0 {
-		device.peers.RLock()
-		for _, peer := range device.peers.keyMap {
-			if peer.queue.outbound != nil {
-				device.flushOutboundQueue(peer.queue.outbound)
-			}
-		}
-		device.peers.RUnlock()
+		device.flushStoppedPeerOutboundQueues()
 		runtime.Gosched()
 	}
 	ps.wg.Wait()
+	// 归还退出前最后入队的残留容器（此时所有探针发送 goroutine 已退出）。
+	device.flushStoppedPeerOutboundQueues()
+}
+
+func (device *Device) flushStoppedPeerOutboundQueues() {
+	device.peers.RLock()
+	defer device.peers.RUnlock()
+	for _, peer := range device.peers.keyMap {
+		if peer.queue.outbound != nil {
+			device.flushOutboundQueue(peer.queue.outbound)
+		}
+	}
 }
