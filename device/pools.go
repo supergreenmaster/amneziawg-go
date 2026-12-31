@@ -35,6 +35,22 @@ func (p *WaitPool) Get() any {
 	return p.pool.Get()
 }
 
+// TryGet 非阻塞地获取对象；池达到上限时返回 (nil, false)。
+// 与 Get/Put 共用 count 计数。
+func (p *WaitPool) TryGet() (any, bool) {
+	if p.max == 0 {
+		return p.pool.Get(), true
+	}
+	p.lock.Lock()
+	if p.count >= p.max {
+		p.lock.Unlock()
+		return nil, false
+	}
+	p.count++
+	p.lock.Unlock()
+	return p.pool.Get(), true
+}
+
 func (p *WaitPool) Put(x any) {
 	p.pool.Put(x)
 	if p.max == 0 {
